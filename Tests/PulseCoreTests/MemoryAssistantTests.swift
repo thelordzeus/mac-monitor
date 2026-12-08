@@ -244,6 +244,42 @@ struct MemoryAssistantTests {
     }
   }
 
+  @Test func streamRetryWaitsForTheCompletedReply() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var session = try fixture.startedTurn()
+
+    #expect(try session.receive(RPCFixture.streamError(), diagnostics: Data()) == nil)
+    var failed = session
+    #expect(throws: MemoryAssistantError.network) {
+      try failed.receive(RPCFixture.streamError(willRetry: false), diagnostics: Data())
+    }
+    #expect(try session.receive(Data(RPCFixture.item("agentMessage").utf8), diagnostics: Data()) == nil)
+    guard case .complete(let reply) = try session.receive(Data(RPCFixture.completed.utf8), diagnostics: Data()) else {
+      Issue.record("The recovered turn did not yield its completed reply")
+      return
+    }
+    #expect(reply == "Sample answer")
+  }
+
+  @Test func streamRetryRequiresTheActiveThreadAndTurn() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var preflight = try fixture.initialized()
+    #expect(throws: MemoryAssistantError.unexpectedResponse) {
+      try preflight.receive(RPCFixture.streamError(), diagnostics: Data())
+    }
+    var session = try fixture.startedTurn()
+    for error in [
+      RPCFixture.streamError(thread: RPCFixture.turnID),
+      RPCFixture.streamError(turn: RPCFixture.threadID),
+    ] {
+      #expect(throws: MemoryAssistantError.unexpectedResponse) {
+        try session.receive(error, diagnostics: Data())
+      }
+    }
+  }
+
   private struct RPCFixture {
     let folder: URL
     let saved: URL
@@ -294,6 +330,12 @@ struct MemoryAssistantTests {
       """
       {"method":"item/completed","params":{"threadId":"\(threadID)","turnId":"\(turnID)","item":{"type":"\(type)","text":"Sample answer"}}}
       """
+    }
+
+    static func streamError(willRetry: Bool = true, thread: String = threadID, turn: String = turnID) -> Data {
+      Data("""
+        {"method":"error","params":{"error":{"message":"stream disconnected"},"willRetry":\(willRetry),"threadId":"\(thread)","turnId":"\(turn)"}}
+        """.utf8)
     }
   }
 
