@@ -26,5 +26,6 @@ let package = Package(
       ]),
     .testTarget(name: "CleanupCoreTests", dependencies: ["CleanupCore"]),
     .testTarget(name: "PulseCoreTests", dependencies: ["PulseCore"]),
+    .testTarget(name: "MacMonitorTests", dependencies: ["MacMonitor", "PulseCore"]),
   ]
 )

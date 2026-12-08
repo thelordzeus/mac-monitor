@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor struct DashboardView: View {
   @ObservedObject var store: MonitorStore
   var exporting = false
+  @State private var memoryQuestion: MemoryQuestionDestination?
   var body: some View {
     VStack(spacing: 0) {
       header
@@ -22,6 +23,7 @@ import SwiftUI
       .frame(minWidth: 1080, minHeight: 740)
       .sheet(isPresented: $store.settingsVisible) { SettingsView(store: store) }
       .sheet(item: $store.selectedApp) { app in AppDetailView(store: store, app: app) }
+      .sheet(item: $memoryQuestion) { MemoryQuestionSheet(store: store, destination: $0) }
       .sheet(isPresented: $store.alertsVisible) { AlertsView(store: store) }
       .alert(
         AppIdentity.name,
@@ -269,9 +271,15 @@ import SwiftUI
           Text(summary.unit).font(.system(size: 22, weight: .semibold)).foregroundStyle(Color.muted)
         }.lineLimit(1).minimumScaleFactor(0.65)
         if tab == .memory {
-          StatusPill(
-            title: s.pressure, color: s.pressure == "Normal" ? MonitorTab.battery.color : .orange,
-            symbol: s.pressure == "Normal" ? "checkmark" : "exclamationmark")
+          HStack(spacing: 8) {
+            StatusPill(
+              title: s.pressure, color: s.pressure == "Normal" ? MonitorTab.battery.color : .orange,
+              symbol: s.pressure == "Normal" ? "checkmark" : "exclamationmark")
+            if !exporting {
+              Button("Ask Codex", systemImage: "bubble.left") { memoryQuestion = .init() }
+                .controlSize(.small).help("Ask about memory usage")
+            }
+          }
         }
         Spacer()
         ForEach(summary.facts, id: \.0) { label, value in
@@ -407,7 +415,9 @@ import SwiftUI
         index, app in
         AppTableRow(
           store: store, app: app, tab: tab, highlighted: index == 0,
-          maximum: store.apps.map { $0.value(for: tab) }.max() ?? 1)
+          maximum: store.apps.map { $0.value(for: tab) }.max() ?? 1,
+          askMemory: tab == .memory && !app.isSystem && !exporting
+            ? { memoryQuestion = .init(appID: app.id) } : nil)
       }
       if tab == .network && !store.snapshot.networkAvailable {
         Text("Per-app network counters are unavailable. System traffic is still monitored.").font(
@@ -681,6 +691,7 @@ struct AppTableRow: View {
   var tab: MonitorTab
   var highlighted: Bool
   var maximum: Double
+  var askMemory: (() -> Void)? = nil
   @State private var hover = false
   var body: some View {
     Button {
@@ -709,6 +720,9 @@ struct AppTableRow: View {
         highlighted || hover ? Color.window : .clear, in: RoundedRectangle(cornerRadius: 14)
       ).contentShape(Rectangle())
     }.buttonStyle(.plain).foregroundStyle(.white).onHover { hover = $0 }.contextMenu {
+      if let askMemory {
+        Button("Ask Codex About Memory…", action: askMemory)
+      }
       Button(store.pinnedApps.contains(app.id) ? "Unpin" : "Pin to Top") {
         if store.pinnedApps.contains(app.id) {
           store.pinnedApps.remove(app.id)

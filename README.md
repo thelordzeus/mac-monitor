@@ -4,7 +4,7 @@
 
 A native macOS app for **system monitoring and cleanup**. Watch live system and app statistics, then explore your storage, review files to remove, recover unresponsive apps and manage development processes — all in one dark interface.
 
-Runs locally, with no account, telemetry, cloud service or web server required. Built with SwiftUI, AppKit, C and Objective-C.
+Monitoring and cleanup run locally without an account or web server. The optional memory assistant uses your signed-in Codex CLI. Built with SwiftUI, AppKit, C and Objective-C.
 
 **[Download for Mac — DMG](https://github.com/thelordzeus/mac-monitor/releases/latest/download/Mac-Pulse-arm64.dmg)** · [ZIP](https://github.com/thelordzeus/mac-monitor/releases/latest/download/Mac-Pulse-arm64.zip) · [Release notes](https://github.com/thelordzeus/mac-monitor/releases/latest)
 
@@ -20,7 +20,7 @@ The top navigation adapts to the window width: full labels on wider windows, and
 | --- | --- |
 | **Overview** | Six live metric cards, recent charts, memory breakdowns, app memory and app CPU energy. Temperatures, fans and thermal state appear when available. |
 | **CPU** | Total, user and system usage, load average, core count, app rankings and individual processes. |
-| **Memory** | App, wired, compressed, reserved, cached, free and swap memory, available RAM, pressure and grouped app footprints. |
+| **Memory** | App, wired, compressed, reserved, cached, free and swap memory, available RAM, pressure, grouped app footprints and optional explanations from Codex. |
 | **Disk** | Free/used capacity, mounted volumes, physical read/write rates and app writes. |
 | **Network** | Download/upload rates, current interface, app traffic and totals observed while monitoring. |
 | **GPU** | Driver utilization, graphics memory, app GPU time, recent average and peak. |
@@ -29,6 +29,18 @@ The top navigation adapts to the window width: full labels on wider windows, and
 | **Bluetooth** | Connected/paired devices and reported battery levels, including earbud/case readings when macOS supplies them. |
 | **Projects** | Runtimes grouped by working directory, listening ports, observed CPU inactivity and confirmed process termination. |
 | **Storage growth** | Save folder-size snapshots, compare complete scans and explore a clickable storage map. |
+
+## Ask about memory
+
+Open **Memory → Ask Codex** to ask about system RAM, pressure or swap. Choose an app in the sheet, right-click a Memory ranking row and choose **Ask Codex About Memory…**, or open that action in an app's details.
+
+Review the readings and press **Ask Codex** to send the question to OpenAI. Use the refresh button to review a newer sample. A follow-up includes the previous question and reply, and **Start over** clears that exchange. The readings contain the RAM breakdown, pressure, swap and up to five named app groups in total. An app question includes the selected group, up to four other groups and up to four unnamed process footprints for the selected app. A single snapshot can suggest causes and checks without establishing a memory leak.
+
+This feature uses the official Codex CLI **0.159.2** with a personal ChatGPT sign-in in its default file-backed store. Install that version in a standard location such as Homebrew's bin directory or `~/.local/bin`, run `codex login` in Terminal and choose **Sign in with ChatGPT**. Use `codex login status` to check your sign-in. Mac Pulse finds the CLI when launched from Finder. An API key, custom Codex home or managed Codex setup falls outside the verified setup. [Codex CLI authentication](https://learn.chatgpt.com/docs/auth)
+
+Mac Pulse checks the personal ChatGPT account and standard OpenAI routing in a temporary Codex process. It removes the read-only login reference before sending the readings to an ephemeral, tool-disabled turn in that same process. Run `codex login` in Terminal to renew an expired login. The memory summary excludes private paths, command lines, thread titles, file contents and machine or account identifiers. Closing the sheet discards the conversation in Mac Pulse, and the monitoring dashboard keeps collecting during a request.
+
+![Mac Pulse memory assistant with fictional app footprints, a reviewed RAM sample and a follow-up question](artifacts/screenshots/memory-assistant.png)
 
 ## Clean up and regain control
 
