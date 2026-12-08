@@ -361,6 +361,7 @@ struct AppDetailView: View {
   @State private var quit = false
   @State private var force = false
   @State private var process: ProcessStat?
+  @State private var memoryQuestion: MemoryQuestionDestination?
   var current: AppStat { store.snapshot.apps.first { $0.id == app.id } ?? app }
   var body: some View {
     VStack(spacing: 18) {
@@ -373,6 +374,11 @@ struct AppDetailView: View {
           ).foregroundStyle(Color.muted)
         }
         Spacer()
+        if !app.isSystem {
+          Button("Ask Codex About Memory…", systemImage: "bubble.left") {
+            memoryQuestion = .init(appID: app.id)
+          }
+        }
         Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
       }
       HStack(spacing: 14) {
@@ -443,6 +449,7 @@ struct AppDetailView: View {
         }.tint(.red)
       }
     }.padding(24).frame(width: 700).background(Color.window).preferredColorScheme(.dark)
+      .sheet(item: $memoryQuestion) { MemoryQuestionSheet(store: store, destination: $0) }
       .alert("\(force ? "Force quit" : "Quit") \(process?.name ?? app.name)?", isPresented: $quit) {
         Button("Cancel", role: .cancel) {}
         Button(force ? "Force Quit" : "Quit", role: .destructive) {
