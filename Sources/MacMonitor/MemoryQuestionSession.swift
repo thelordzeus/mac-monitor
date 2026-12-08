@@ -26,12 +26,14 @@ extension Snapshot {
     case "Critical": pressure = .critical
     default: pressure = .unavailable
     }
+    var sharedAppIDs = Set(appID.map { [$0] } ?? [])
+    let rankedApps = apps.filter { !$0.isSystem && sharedAppIDs.insert($0.id).inserted }
     return MemoryQuestionContext(
       reading: .init(
         total: totalMemory, used: memoryUsed, available: availableMemory, apps: appMemory,
         wired: wired, compressed: compressed, reserved: reservedMemory, cached: cached, free: free,
         swap: swap, pressure: pressure),
-      topApps: apps.filter { !$0.isSystem }.map(footprint), target: target)
+      topApps: rankedApps.map(footprint), target: target)
   }
 }
 
@@ -73,10 +75,11 @@ extension Snapshot {
   }
   var hasSample: Bool { snapshot.totalMemory.isFinite && snapshot.totalMemory > 0 }
   var busy: Bool { phase == .asking || phase == .cancelling }
+  var normalizedDraft: String { MemoryQuestion.normalizedQuestion(draft) }
   var canSend: Bool {
-    !busy && hasSample && !targetMissing
-      && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && draft.utf8.count <= MemoryQuestion.questionLimit
+    let question = normalizedDraft
+    return !busy && hasSample && !targetMissing && !question.isEmpty
+      && question.utf8.count <= MemoryQuestion.questionLimit
   }
 
   func refresh(_ snapshot: Snapshot) {
@@ -104,7 +107,7 @@ extension Snapshot {
     guard canSend else { return nil }
     let question: MemoryQuestion
     do {
-      question = try MemoryQuestion(question: draft, context: context, previous: previous)
+      question = try MemoryQuestion(question: normalizedDraft, context: context, previous: previous)
     } catch {
       phase = .failed(error as? MemoryAssistantError ?? .unexpectedResponse)
       return nil

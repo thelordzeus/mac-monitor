@@ -78,10 +78,12 @@ public struct MemoryQuestionContext: Sendable {
       "Reserved: \(memory(reading.reserved)) · Cached: \(memory(reading.cached)) · Free: \(memory(reading.free))",
       "Memory pressure: \(reading.pressure.rawValue) · Swap used: \(memory(reading.swap))",
     ]
+    let rankedLimit: Int
     switch target {
     case .system:
-      break
+      rankedLimit = Self.topAppLimit
     case .app(let app, let processBytes, let restricted):
+      rankedLimit = Self.topAppLimit - 1
       lines.append("Selected app: \(appLine(app))")
       let largest = processBytes.filter { $0.isFinite && $0 > 0 }.sorted(by: >)
         .prefix(Self.processLimit).map(memory)
@@ -90,10 +92,11 @@ public struct MemoryQuestionContext: Sendable {
       }
       if restricted { lines.append("Some processes have restricted readings.") }
     case .unavailable:
+      rankedLimit = Self.topAppLimit
       lines.append("The selected app is absent from this memory sample.")
     }
     let top = topApps.filter { $0.bytes.isFinite && $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
-      .prefix(Self.topAppLimit)
+      .prefix(rankedLimit)
     if !top.isEmpty {
       lines.append("Largest app groups (including helpers):")
       lines += top.map(appLine)
@@ -122,8 +125,12 @@ public struct MemoryQuestion: Sendable {
   public let context: MemoryQuestionContext
   public let previous: Exchange?
 
+  public static func normalizedQuestion(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   public init(question: String, context: MemoryQuestionContext, previous: Exchange? = nil) throws {
-    let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
+    let question = Self.normalizedQuestion(question)
     guard !question.isEmpty else { throw MemoryAssistantError.emptyQuestion }
     guard question.utf8.count <= Self.questionLimit,
       (previous?.question.utf8.count ?? 0) <= Self.questionLimit,
@@ -149,6 +156,6 @@ public struct MemoryQuestion: Sendable {
 public enum MemoryAssistantError: Error, Equatable {
   case emptyQuestion, questionTooLong
   case missingCLI, unsupportedCLI, isolationUnavailable, managedCLI
-  case signInRequired, subscriptionRequired, loginUnavailable
+  case signInRequired, subscriptionRequired, loginUnavailable, unsupportedAccount, loginChanged
   case launchFailed, network, usageLimit, timedOut, responseTooLarge, unexpectedResponse, toolActivity
 }

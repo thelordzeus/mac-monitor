@@ -108,7 +108,7 @@ struct MemoryQuestionDestination: Identifiable {
         .textFieldStyle(.plain).lineLimit(2...3).padding(9)
         .background(Color.surface, in: RoundedRectangle(cornerRadius: 8))
         .accessibilityLabel(label).disabled(session.busy)
-      if session.draft.utf8.count > MemoryQuestion.questionLimit {
+      if session.normalizedDraft.utf8.count > MemoryQuestion.questionLimit {
         Text("Shorten the question to send it.").font(.system(size: 11)).foregroundStyle(.orange)
       }
       status
@@ -213,6 +213,10 @@ private extension MemoryAssistantError {
       return "Run codex login in Terminal and choose Sign in with ChatGPT using the default CLI login storage."
     case .loginUnavailable:
       return "Mac Pulse could not verify your Codex login. Check codex login status in Terminal, then retry."
+    case .unsupportedAccount:
+      return "Use a personal ChatGPT account with the standard OpenAI endpoint. Check your active account in Codex in Terminal."
+    case .loginChanged:
+      return "Your Codex login changed during the check. Confirm the active account in Terminal, then retry."
     case .network:
       return "Codex could not reach OpenAI. Check your connection and try again."
     case .usageLimit:

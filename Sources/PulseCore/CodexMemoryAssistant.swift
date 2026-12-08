@@ -5,27 +5,31 @@ import Foundation
 /// Runs the user's official local Codex CLI using its saved ChatGPT login.
 public struct CodexMemoryAssistant: Sendable {
   private let home: URL
+  private let executables: [URL]
   private let run: @Sendable (MemoryAssistantInvocation) async throws -> MemoryAssistantProcessResult
   public static let supportedVersion = "0.159.2"
   private static let model = "gpt-5.6-luna"
 
   public init() {
-    home = FileManager.default.homeDirectoryForCurrentUser
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    self.home = home
+    executables = Self.findCLIs(home: home)
     run = { try await MemoryAssistantProcess.run($0) }
   }
 
   init(
-    home: URL,
+    home: URL, executables: [URL],
     run: @escaping @Sendable (MemoryAssistantInvocation) async throws -> MemoryAssistantProcessResult
   ) {
     self.home = home
+    self.executables = executables
     self.run = run
   }
 
   public func answer(_ question: MemoryQuestion) async throws -> String {
     try Task.checkCancellation()
     let input = try question.encoded()
-    guard let executable = Self.findCLI(home: home) else { throw MemoryAssistantError.missingCLI }
+    guard !executables.isEmpty else { throw MemoryAssistantError.missingCLI }
     guard !Self.hasManagedSettings() else { throw MemoryAssistantError.managedCLI }
     let sandbox = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
     guard FileManager.default.isExecutableFile(atPath: sandbox.path) else {
@@ -35,32 +39,55 @@ public struct CodexMemoryAssistant: Sendable {
     defer { try? FileManager.default.removeItem(at: directory) }
     let authFile = home.appendingPathComponent(".codex", isDirectory: true).resolvingSymlinksInPath()
       .appendingPathComponent("auth.json")
+    guard let originalLogin = LoginFileVersion(authFile) else { throw MemoryAssistantError.signInRequired }
     // Give the CLI a disposable CODEX_HOME for its required installation state. The link
     // lets Codex open its existing login in place without Mac Pulse reading or copying it.
     try FileManager.default.createSymbolicLink(
       at: directory.appendingPathComponent("auth.json"), withDestinationURL: authFile)
     let catalog = directory.appendingPathComponent("models.json")
     try Self.modelCatalog.write(to: catalog, atomically: true, encoding: .utf8)
-    let installed = try await run(Self.invocation(
-      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .version))
-    try Self.checkVersion(installed)
+    let executable = try await supportedCLI(sandbox: sandbox, directory: directory, authFile: authFile)
     let login = try await run(Self.invocation(
       executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .login))
     try Self.checkLogin(login)
+    let account = try await run(Self.invocation(
+      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .account))
+    try Self.checkAccount(account)
+    // Only metadata is inspected. If Terminal changed the active login during the
+    // account check, require a new authorization before supplying the question.
+    guard LoginFileVersion(authFile) == originalLogin else { throw MemoryAssistantError.loginChanged }
     let result = try await run(Self.invocation(
       executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .answer,
       input: input))
     return try Self.reply(from: result)
   }
 
-  static func findCLI(home: URL) -> URL? {
+  private func supportedCLI(sandbox: URL, directory: URL, authFile: URL) async throws -> URL {
+    var failure = MemoryAssistantError.unsupportedCLI
+    for candidate in executables {
+      try Task.checkCancellation()
+      do {
+        let result = try await run(Self.invocation(
+          candidate, sandbox: sandbox, directory: directory, authFile: authFile, stage: .version))
+        try Self.checkVersion(result)
+        return candidate
+      } catch let error as MemoryAssistantError {
+        if error != .unsupportedCLI { failure = error }
+      }
+    }
+    throw failure
+  }
+
+  static func findCLIs(home: URL) -> [URL] {
     let directories = [
       "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin",
       home.appendingPathComponent(".local/bin").path, home.appendingPathComponent(".npm-global/bin").path,
     ]
+    var seen = Set<URL>()
+    var found: [URL] = []
     for directory in directories {
       let launcher = URL(fileURLWithPath: directory).appendingPathComponent("codex").resolvingSymlinksInPath()
-      let candidate: URL
+      let candidates: [URL]
       if launcher.path.hasSuffix("/@openai/codex/bin/codex.js") {
         // The npm launcher runs Node and then a child process. Use the same vendor CLI directly.
         #if arch(arm64)
@@ -70,22 +97,22 @@ public struct CodexMemoryAssistant: Sendable {
         #endif
         let package = launcher.deletingLastPathComponent().deletingLastPathComponent()
         let dependency = "node_modules/@openai/codex-darwin-\(arch)/vendor/\(triple)/bin/codex"
-        let candidates = [
+        candidates = [
           package.appendingPathComponent(dependency),
           package.deletingLastPathComponent().appendingPathComponent("codex-darwin-\(arch)/vendor/\(triple)/bin/codex"),
         ]
-        guard let binary = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) })
-        else { continue }
-        candidate = binary.resolvingSymlinksInPath()
       } else {
-        candidate = launcher
+        candidates = [launcher]
       }
-      if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
+      for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate.path) {
+        let resolved = candidate.resolvingSymlinksInPath()
+        if seen.insert(resolved).inserted { found.append(resolved) }
+      }
     }
-    return nil
+    return found
   }
 
-  enum Stage { case version, login, answer }
+  enum Stage { case version, login, account, answer }
 
   static func invocation(
     _ executable: URL, sandbox: URL, directory: URL, authFile: URL, stage: Stage, input: Data = Data()
@@ -94,6 +121,9 @@ public struct CodexMemoryAssistant: Sendable {
     let environment = [
       "HOME": path, "TMPDIR": path + "/", "PATH": "/usr/bin:/bin", "CODEX_HOME": path,
       "LANG": "en_US.UTF-8", "TZ": "UTC", "TERM": "dumb",
+      // The pinned CLI uses this override for both proactive and 401-triggered refresh.
+      // An invalid absolute URL fails in its HTTP client before it can reach an authority.
+      "CODEX_REFRESH_TOKEN_URL_OVERRIDE": "",
     ]
     let configuration = [
       "cli_auth_credentials_store=\"file\"", "model_provider=\"openai\"",
@@ -107,7 +137,7 @@ public struct CodexMemoryAssistant: Sendable {
       arguments = ["--version"]
     case .login:
       arguments = ["login", "status"] + configuration.flatMap { ["-c", $0] }
-    case .answer:
+    case .account, .answer:
       let controls = [
         "forced_login_method=\"chatgpt\"", "approval_policy=\"never\"", "allow_login_shell=false",
         "web_search=\"disabled\"", "mcp_servers={}", "project_doc_max_bytes=0",
@@ -127,24 +157,42 @@ public struct CodexMemoryAssistant: Sendable {
         "skill_mcp_dependency_install", "skill_search", "sleep_tool", "standalone_web_search",
         "tool_suggest", "view_image", "workspace_dependencies",
       ]
-      arguments = [
-        "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral",
-        "--skip-git-repo-check", "--sandbox", "read-only", "--json", "--color", "never", "--model", model,
-      ] + (configuration + controls).flatMap { ["-c", $0] } + disabled.flatMap { ["--disable", $0] }
-        + ["-"]
+      let restrictions = (configuration + controls).flatMap { ["-c", $0] }
+        + disabled.flatMap { ["--disable", $0] }
+      if stage == .account {
+        arguments = ["app-server", "--stdio", "--strict-config"] + restrictions
+      } else {
+        arguments = [
+          "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral",
+          "--skip-git-repo-check", "--sandbox", "read-only", "--json", "--color", "never", "--model", model,
+        ] + restrictions + ["-"]
+      }
     }
+    let initialize = """
+      {"id":1,"method":"initialize","params":{"clientInfo":{"name":"mac_pulse","version":"1"},"capabilities":{"experimentalApi":true}}}
+
+      """
+    let readAccount = """
+      {"method":"initialized"}
+      {"id":2,"method":"account/read","params":{"refreshToken":false}}
+
+      """
     return MemoryAssistantInvocation(
       executable: sandbox,
       arguments: [
         "-D", "CLI=\(executable.path)", "-D", "WORK=\(path)", "-D", "AUTH=\(authFile.path)",
         "-p", profile(for: stage), executable.path,
       ] + arguments,
-      directory: directory, environment: environment, input: input, timeout: stage == .answer ? 60 : 10)
+      directory: directory, environment: environment,
+      input: stage == .account ? Data(initialize.utf8) : stage == .answer ? input : Data(),
+      handshake: stage == .account
+        ? .init(afterResponseID: 1, nextInput: Data(readAccount.utf8), closeAfterResponseID: 2) : nil,
+      timeout: stage == .answer ? 60 : stage == .version ? 3 : 10)
   }
 
   private static func profile(for stage: Stage) -> String {
     // Explicitly allow only the CLI to execute, and only allow the filesystem reads it needs.
-    // The official CLI can refresh its file-backed login in place, with unlink/create denied.
+    // The official CLI receives read-only access to the shared login and can write its own scratch state.
     let profile = """
       (version 1)
       (allow default)
@@ -161,6 +209,7 @@ public struct CodexMemoryAssistant: Sendable {
         (literal "/private/etc/ssl/cert.pem"))
       (deny file-write* (with no-log))
       (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
+      (deny file-write* (literal (param "AUTH")) (with no-log))
       (deny network-bind (with no-log))
       """
     switch stage {
@@ -172,10 +221,9 @@ public struct CodexMemoryAssistant: Sendable {
         \n(deny network-outbound (with no-log))
         (allow file-read-data (literal (param "AUTH")))
         """
-    case .answer:
+    case .account, .answer:
       return profile + """
         \n(allow file-read-data (literal (param "AUTH")))
-        (allow file-write-data (literal (param "AUTH")))
         """
     }
   }
@@ -194,6 +242,70 @@ public struct CodexMemoryAssistant: Sendable {
     if result.status == 0 { throw MemoryAssistantError.subscriptionRequired }
     if lines.contains("Not logged in") { throw MemoryAssistantError.signInRequired }
     throw MemoryAssistantError.loginUnavailable
+  }
+
+  private struct LoginFileVersion: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let modified: timespec
+    let changed: timespec
+    let size: off_t
+
+    init?(_ file: URL) {
+      var info = stat()
+      guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+      device = info.st_dev
+      inode = info.st_ino
+      modified = info.st_mtimespec
+      changed = info.st_ctimespec
+      size = info.st_size
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+      lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size
+        && lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec
+        && lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
+    }
+  }
+
+  private struct AccountResponse: Decodable {
+    struct Account: Decodable {
+      let type: String
+      let planType: String?
+    }
+    struct Routing: Decodable {
+      let backendOrigin: String
+      let accountRoutingOverride: String
+    }
+    struct Status: Decodable {
+      let account: Account?
+      let requiresOpenaiAuth: Bool
+      let workspaceRouting: Routing?
+    }
+    struct Failure: Decodable { let message: String }
+    let result: Status?
+    let error: Failure?
+  }
+
+  static func checkAccount(_ result: MemoryAssistantProcessResult) throws {
+    let diagnosticError = errorCategory(String(decoding: result.diagnostics, as: UTF8.self))
+    let replies = MemoryAssistantProcess.responses(to: 2, in: result.output)
+    guard result.status == 0, replies.count == 1, let data = replies.first,
+      let reply = try? JSONDecoder().decode(AccountResponse.self, from: data)
+    else { throw diagnosticError ?? MemoryAssistantError.loginUnavailable }
+    if let failure = reply.error {
+      throw errorCategory(failure.message) ?? diagnosticError ?? MemoryAssistantError.loginUnavailable
+    }
+    guard let status = reply.result, status.requiresOpenaiAuth else {
+      throw MemoryAssistantError.unsupportedAccount
+    }
+    guard let account = status.account else { throw MemoryAssistantError.signInRequired }
+    guard account.type == "chatgpt" else { throw MemoryAssistantError.subscriptionRequired }
+    let personalPlans: Set<String> = ["free", "go", "plus", "pro", "prolite", "promax"]
+    guard let plan = account.planType, personalPlans.contains(plan),
+      let routing = status.workspaceRouting, routing.backendOrigin == "https://chatgpt.com",
+      routing.accountRoutingOverride == "NO_CONSTRAINT"
+    else { throw MemoryAssistantError.unsupportedAccount }
   }
 
   private struct Event: Decodable {
@@ -237,7 +349,7 @@ public struct CodexMemoryAssistant: Sendable {
           if event.type == "item.completed" { answer = item.text }
         case "error":
           // A CLI warning can signal that a requested control could not be applied.
-          throw MemoryAssistantError.unexpectedResponse
+          throw error ?? MemoryAssistantError.unexpectedResponse
         default:
           throw MemoryAssistantError.toolActivity
         }

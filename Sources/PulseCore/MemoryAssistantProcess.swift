@@ -2,11 +2,18 @@ import Darwin
 import Foundation
 
 struct MemoryAssistantInvocation: Sendable {
+  struct InputHandshake: Sendable {
+    let afterResponseID: Int
+    let nextInput: Data
+    let closeAfterResponseID: Int
+  }
+
   let executable: URL
   let arguments: [String]
   let directory: URL
   let environment: [String: String]
   var input = Data()
+  var handshake: InputHandshake?
   var timeout: TimeInterval = 10
 }
 
@@ -79,6 +86,8 @@ enum MemoryAssistantProcess {
       }
     }
 
+    var pendingInput = invocation.input
+    var handshake = invocation.handshake
     var written = 0
     var inputOpen = true
     var stdoutData = Data()
@@ -89,15 +98,12 @@ enum MemoryAssistantProcess {
     while true {
       if cancellation.isCancelled { throw CancellationError() }
       if ProcessInfo.processInfo.systemUptime >= deadline { throw MemoryAssistantError.timedOut }
-      if inputOpen {
-        if written < invocation.input.count {
-          let count = invocation.input.withUnsafeBytes { bytes in
-            Darwin.write(writer.fileDescriptor, bytes.baseAddress!.advanced(by: written), bytes.count - written)
-          }
-          if count > 0 { written += count }
-          if count < 0 && errno != EAGAIN && errno != EINTR { inputOpen = false }
+      if inputOpen && written < pendingInput.count {
+        let count = pendingInput.withUnsafeBytes { bytes in
+          Darwin.write(writer.fileDescriptor, bytes.baseAddress!.advanced(by: written), bytes.count - written)
         }
-        if !inputOpen || written == invocation.input.count {
+        if count > 0 { written += count }
+        if count < 0 && errno != EAGAIN && errno != EINTR {
           try? writer.close()
           inputOpen = false
         }
@@ -108,6 +114,20 @@ enum MemoryAssistantProcess {
       if stderrOpen {
         stderrOpen = try read(stderr.fileDescriptor, into: &stderrData, limit: diagnosticLimit, buffer: &buffer)
       }
+      if inputOpen && written == pendingInput.count {
+        if let next = handshake {
+          if !responses(to: next.afterResponseID, in: stdoutData).isEmpty {
+            pendingInput = next.nextInput
+            written = 0
+            handshake = nil
+          }
+        } else if invocation.handshake.map({
+          !responses(to: $0.closeAfterResponseID, in: stdoutData).isEmpty
+        }) ?? true {
+          try? writer.close()
+          inputOpen = false
+        }
+      }
       if !stdoutOpen && !stderrOpen && !process.isRunning {
         completed = true
         return MemoryAssistantProcessResult(
@@ -116,8 +136,19 @@ enum MemoryAssistantProcess {
       var descriptors: [pollfd] = []
       if stdoutOpen { descriptors.append(pollfd(fd: stdout.fileDescriptor, events: Int16(POLLIN), revents: 0)) }
       if stderrOpen { descriptors.append(pollfd(fd: stderr.fileDescriptor, events: Int16(POLLIN), revents: 0)) }
-      if inputOpen { descriptors.append(pollfd(fd: writer.fileDescriptor, events: Int16(POLLOUT), revents: 0)) }
+      if inputOpen && written < pendingInput.count {
+        descriptors.append(pollfd(fd: writer.fileDescriptor, events: Int16(POLLOUT), revents: 0))
+      }
       _ = poll(&descriptors, nfds_t(descriptors.count), 25)
+    }
+  }
+
+  static func responses(to id: Int, in output: Data) -> [Data] {
+    struct ResponseID: Decodable { let id: Int? }
+    let decoder = JSONDecoder()
+    return output.split(separator: 0x0a).compactMap { line in
+      let data = Data(line)
+      return (try? decoder.decode(ResponseID.self, from: data))?.id == id ? data : nil
     }
   }
 

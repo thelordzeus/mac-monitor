@@ -61,6 +61,47 @@ import Testing
     #expect(session.canSend)
   }
 
+  @Test func selectedAppUsesOneNameSlotAndStableIdentityDeduplicatesTheRanking() throws {
+    var snapshot = Self.snapshot()
+    let template = snapshot.apps[0]
+    snapshot.apps = (1...7).map { rank in
+      var app = template
+      app.id = "/PRIVATE/Ranked-\(rank).app"
+      app.name = "Ranked Example \(rank)"
+      app.processes = [template.processes[0]]
+      app.processes[0].memory = Double(rank) * 1_048_576
+      return app
+    }
+    var repeated = snapshot.apps[6]
+    repeated.name = "Duplicate Group"
+    snapshot.apps.append(repeated)
+    for selected in [snapshot.apps[0], snapshot.apps[6]] {
+      let summary = snapshot.memoryQuestionContext(appID: selected.id).summary
+      let groups = summary.split(whereSeparator: \.isNewline).filter { $0.contains("Ranked Example") }
+      #expect(groups.count == 5)
+      #expect(groups.filter { $0.contains(selected.name) }.count == 1)
+      #expect(summary.contains("Selected app: \(selected.name)"))
+      #expect(!summary.contains("Duplicate Group"))
+      #expect(!summary.contains("/PRIVATE"))
+    }
+  }
+
+  @Test func draftValidationAndSentQuestionUseTheTrimmedText() async throws {
+    let provider = Provider()
+    let session = MemoryQuestionSession(snapshot: Self.snapshot(), appID: nil) { try await provider.reply($0) }
+    session.draft = "   \n"
+    #expect(!session.canSend)
+    session.draft = String(repeating: "a", count: MemoryQuestion.questionLimit + 1)
+    #expect(!session.canSend)
+    let valid = String(repeating: "a", count: 990)
+    session.draft = "      " + valid + "     "
+    #expect(session.canSend)
+    #expect(session.normalizedDraft == valid)
+    let task = try #require(session.send())
+    await task.value
+    #expect(await provider.requests.first?.question == valid)
+  }
+
   @Test func cancellationAndRetryPreserveTheApprovedDraft() async throws {
     let provider = Provider()
     await provider.setFailure(.network)
@@ -121,7 +162,8 @@ import Testing
     }
     store.search = ""
     let size = NSSize(width: 1260, height: 840)
-    let dashboard = DashboardView(store: store).frame(width: size.width, height: size.height)
+    let dashboard = DashboardView(store: store).environmentObject(store)
+      .frame(width: size.width, height: size.height)
     try await Self.capture(dashboard, size: size).write(to: folder.appendingPathComponent("memory.png"))
   }
 
