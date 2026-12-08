@@ -1,4 +1,4 @@
-Mac Pulse 1.5.2
+Mac Pulse 1.6.0
 
 Requirements
 Apple Silicon Mac (M1 or later), macOS 14.2 or later.
@@ -29,6 +29,14 @@ The dashboard and menu-bar panel show live readings. Click a card to open its
 tab. Clicking outside the menu-bar panel dismisses it. Closing the dashboard
 keeps the monitor running; use Quit or Command-Q to exit completely.
 
+Memory questions
+Open Memory > Ask Codex for a system question, or choose Ask Codex About Memory
+from an app's ranking row or details. Install the official Codex CLI 0.159.2
+in a standard location such as Homebrew's bin directory or ~/.local/bin.
+Run codex login in Terminal and choose personal ChatGPT sign-in with Codex's
+default file-backed login. Review the question and readings before pressing
+Ask Codex to send them to OpenAI. Monitoring continues during the request.
+
 Optional access
 Per-app audio mixing requires macOS system-audio permission. You can enable it
 under Privacy & Security > Screen & System Audio Recording and relaunch.
@@ -45,9 +53,9 @@ Media export needs an existing ffmpeg/ffprobe installation and keeps originals.
 Cleanup history is stored under:
 ~/Library/Application Support/MacMonitor/Cleanup
 
-Your data stays on this Mac. History is stored in:
+Monitoring history is stored locally at
 ~/Library/Application Support/MacMonitor/history.sqlite
 
 Hardware readings vary by Mac. Dashes mean a reading is unavailable. Desktop
 Macs do not have an internal battery. Fan speeds are read-only; manual fan
-control is not included. This app does not require an account or a web server.
+control is not included. Monitoring and cleanup run locally.

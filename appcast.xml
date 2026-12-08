@@ -6,6 +6,26 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Mac Pulse</title>
         <item>
+            <title>1.6.0</title>
+            <pubDate>Tue, 08 Dec 2026 23:04:17 +0530</pubDate>
+            <link>https://github.com/thelordzeus/mac-monitor/releases/tag/v1.6.0</link>
+            <sparkle:version>13</sparkle:version>
+            <sparkle:shortVersionString>1.6.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Mac Pulse 1.6.0
+
+- Ask Codex about system RAM, memory pressure, and swap from **Memory → Ask Codex**. For a question about one app, choose **Ask Codex About Memory…** from its ranking row or details.
+- Review the question and current readings before sending them to OpenAI. The summary includes up to five named app groups and, for a selected app, up to four anonymous process footprints.
+- Refresh the readings, cancel or retry a request, and ask a follow-up in the same sheet. Mac Pulse continues monitoring while Codex answers.
+
+Memory questions use the official Codex CLI **0.159.2**. Run `codex login` in Terminal and sign in with a personal ChatGPT account using Codex’s default file-backed login. [Setup and usage](https://github.com/thelordzeus/mac-monitor/blob/main/README.md#ask-about-memory)
+
+Requires an Apple Silicon Mac running macOS 14.2 or newer. macOS may require first-launch approval for this ad hoc-signed build.
+]]></description>
+            <enclosure url="https://github.com/thelordzeus/mac-monitor/releases/download/v1.6.0/Mac-Pulse-arm64.zip" length="4696330" type="application/octet-stream" sparkle:edSignature="0VRKeYPwCmDRk4gx6+VF7LeCYyvhSHdKNii9/XZgTV6bIFJCxQbVGYG0b4sowVmuFZ7EoFUqQN8EaB4JQj0FCQ=="/>
+        </item>
+        <item>
             <title>1.5.2</title>
             <pubDate>Fri, 09 Oct 2026 01:21:43 +0530</pubDate>
             <link>https://github.com/thelordzeus/mac-monitor/releases/tag/v1.5.2</link>
@@ -95,6 +115,6 @@ Requires an Apple Silicon Mac running macOS 14.2 or newer. This build uses free 
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: ZfvNrvoUmmiSu3vqOol1BtG+FM8+L4UfIyXU2+e4JqcXw3DSLf7XN5difZtMUCULpG/jU9aaKnXO6XsvXNSmDw==
-length: 7815
+edSignature: Y+IMshuAw54JAsK2YhMnWwB2m/tsuQU9bqrrFAlMp7o4LQpzfdn2HuTW9xbnpCo/ve7SUQ0Zkij+X2++QzaDCg==
+length: 9610
 -->
