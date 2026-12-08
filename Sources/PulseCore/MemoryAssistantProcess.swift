@@ -2,18 +2,11 @@ import Darwin
 import Foundation
 
 struct MemoryAssistantInvocation: Sendable {
-  struct InputHandshake: Sendable {
-    let afterResponseID: Int
-    let nextInput: Data
-    let closeAfterResponseID: Int
-  }
-
   let executable: URL
   let arguments: [String]
   let directory: URL
   let environment: [String: String]
   var input = Data()
-  var handshake: InputHandshake?
   var timeout: TimeInterval = 10
 }
 
@@ -21,18 +14,32 @@ struct MemoryAssistantProcessResult: Sendable {
   let status: Int32
   let output: Data
   let diagnostics: Data
+  var reply: String?
 }
 
 enum MemoryAssistantProcess {
+  enum Action {
+    case send(Data)
+    case complete(String)
+  }
+
+  typealias ReceiveLine = (Data, Data) throws -> Action?
+  // Construct the stateful receiver on the same worker as the subprocess I/O.
+  typealias Conversation = @Sendable () -> ReceiveLine
+
   static let outputLimit = 128 * 1024
   static let diagnosticLimit = 32 * 1024
 
-  static func run(_ invocation: MemoryAssistantInvocation) async throws -> MemoryAssistantProcessResult {
+  static func run(
+    _ invocation: MemoryAssistantInvocation, conversation: Conversation? = nil
+  ) async throws -> MemoryAssistantProcessResult {
     let cancellation = Cancellation()
     let result = try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async {
-          continuation.resume(with: Result { try invoke(invocation, cancellation: cancellation) })
+          continuation.resume(with: Result {
+            try invoke(invocation, cancellation: cancellation, receiveLine: conversation?())
+          })
         }
       }
     } onCancel: {
@@ -43,7 +50,7 @@ enum MemoryAssistantProcess {
   }
 
   private static func invoke(
-    _ invocation: MemoryAssistantInvocation, cancellation: Cancellation
+    _ invocation: MemoryAssistantInvocation, cancellation: Cancellation, receiveLine: ReceiveLine?
   ) throws -> MemoryAssistantProcessResult {
     guard !cancellation.isCancelled else { throw CancellationError() }
     let process = Process()
@@ -87,10 +94,11 @@ enum MemoryAssistantProcess {
     }
 
     var pendingInput = invocation.input
-    var handshake = invocation.handshake
     var written = 0
     var inputOpen = true
     var stdoutData = Data()
+    var lineStart = 0
+    var reply: String?
     var stderrData = Data()
     var stdoutOpen = true
     var stderrOpen = true
@@ -114,24 +122,34 @@ enum MemoryAssistantProcess {
       if stderrOpen {
         stderrOpen = try read(stderr.fileDescriptor, into: &stderrData, limit: diagnosticLimit, buffer: &buffer)
       }
-      if inputOpen && written == pendingInput.count {
-        if let next = handshake {
-          if !responses(to: next.afterResponseID, in: stdoutData).isEmpty {
-            pendingInput = next.nextInput
-            written = 0
-            handshake = nil
+      if let receiveLine {
+        while let newline = stdoutData[lineStart...].firstIndex(of: 0x0a) {
+          let line = Data(stdoutData[lineStart..<newline])
+          lineStart = newline + 1
+          if let action = try receiveLine(line, stderrData) {
+            guard inputOpen else { throw MemoryAssistantError.unexpectedResponse }
+            switch action {
+            case .send(let message):
+              // A single server event can arrive before a previous write fully drains.
+              pendingInput.removeFirst(written)
+              written = 0
+              pendingInput.append(message)
+            case .complete(let text):
+              reply = text
+              try? writer.close()
+              inputOpen = false
+            }
           }
-        } else if invocation.handshake.map({
-          !responses(to: $0.closeAfterResponseID, in: stdoutData).isEmpty
-        }) ?? true {
-          try? writer.close()
-          inputOpen = false
         }
+      } else if inputOpen && written == pendingInput.count {
+        try? writer.close()
+        inputOpen = false
       }
       if !stdoutOpen && !stderrOpen && !process.isRunning {
         completed = true
         return MemoryAssistantProcessResult(
-          status: process.terminationStatus, output: stdoutData, diagnostics: stderrData)
+          status: process.terminationStatus, output: receiveLine == nil ? stdoutData : Data(),
+          diagnostics: stderrData, reply: reply)
       }
       var descriptors: [pollfd] = []
       if stdoutOpen { descriptors.append(pollfd(fd: stdout.fileDescriptor, events: Int16(POLLIN), revents: 0)) }
@@ -140,15 +158,6 @@ enum MemoryAssistantProcess {
         descriptors.append(pollfd(fd: writer.fileDescriptor, events: Int16(POLLOUT), revents: 0))
       }
       _ = poll(&descriptors, nfds_t(descriptors.count), 25)
-    }
-  }
-
-  static func responses(to id: Int, in output: Data) -> [Data] {
-    struct ResponseID: Decodable { let id: Int? }
-    let decoder = JSONDecoder()
-    return output.split(separator: 0x0a).compactMap { line in
-      let data = Data(line)
-      return (try? decoder.decode(ResponseID.self, from: data))?.id == id ? data : nil
     }
   }
 

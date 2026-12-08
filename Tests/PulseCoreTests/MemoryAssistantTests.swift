@@ -61,22 +61,19 @@ struct MemoryAssistantTests {
     let directory = URL(fileURLWithPath: "/private/tmp/mac-pulse-fixture")
     let sandbox = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
     let authFile = URL(fileURLWithPath: "/example/.codex/auth.json")
-    let input = Data("Synthetic question --search".utf8)
     let invocation = CodexMemoryAssistant.invocation(
-      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .answer, input: input)
+      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .session)
     #expect(invocation.executable == sandbox)
     #expect(invocation.directory == directory)
-    #expect(invocation.input == input)
-    #expect(invocation.arguments.last == "-")
-    #expect(!invocation.arguments.contains("Synthetic question --search"))
+    #expect(invocation.input == CodexMemoryConversation.initialization)
     for argument in [
-      "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--json",
-      "read-only", "forced_login_method=\"chatgpt\"", "approval_policy=\"never\"",
+      "app-server", "--stdio", "--strict-config", "approval_policy=\"never\"",
       "cli_auth_credentials_store=\"file\"", "mcp_servers={}", "web_search=\"disabled\"",
       "shell_tool", "hooks", "plugins", "apps", "include_environment_context=false",
     ] {
       #expect(invocation.arguments.contains(argument))
     }
+    #expect(!invocation.arguments.contains { $0.hasPrefix("forced_login_method") })
     #expect(Set(invocation.environment.keys) == [
       "HOME", "CODEX_HOME", "TMPDIR", "PATH", "LANG", "TZ", "TERM", "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
     ])
@@ -84,146 +81,219 @@ struct MemoryAssistantTests {
     #expect(invocation.environment["CODEX_HOME"] == directory.path)
     #expect(invocation.environment["CODEX_REFRESH_TOKEN_URL_OVERRIDE"] == "")
     #expect(invocation.timeout == 60)
-    let account = CodexMemoryAssistant.invocation(
-      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .account, input: input)
-    #expect(account.arguments.contains("app-server"))
-    #expect(account.input != input)
-    #expect(account.handshake?.closeAfterResponseID == 2)
-    #expect(account.environment["CODEX_REFRESH_TOKEN_URL_OVERRIDE"] == "")
   }
 
   @Test func accountEligibilityRequiresPersonalChatGPTAndStandardRouting() throws {
-    func account(_ type: String, plan: String, origin: String = "https://chatgpt.com",
-      routing: String = "NO_CONSTRAINT", requiresOpenAI: Bool = true
-    ) -> MemoryAssistantProcessResult {
-      result("""
-        {"id":1,"result":{"userAgent":"test cli"}}
-        {"id":2,"result":{"account":{"type":"\(type)","planType":"\(plan)","email":"fixture@example.invalid"},
-        "requiresOpenaiAuth":\(requiresOpenAI),"workspaceRouting":{"backendOrigin":"\(origin)",
-        "accountRoutingOverride":"\(routing)"}}}
-        """.replacingOccurrences(of: ",\n", with: ","))
-    }
-    let personal = account("chatgpt", plan: "pro")
-    try CodexMemoryAssistant.checkAccount(personal)
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    let accepted = RPCFixture.account
     for rejected in [
-      account("chatgpt", plan: "enterprise"),
-      account("chatgpt", plan: "unknown"),
-      account("chatgpt", plan: "pro", origin: "https://example.invalid"),
-      account("chatgpt", plan: "pro", routing: "us"),
-      account("chatgpt", plan: "pro", requiresOpenAI: false),
+      accepted.replacingOccurrences(of: "\"pro\"", with: "\"enterprise\""),
+      accepted.replacingOccurrences(of: "\"pro\"", with: "\"unknown\""),
+      accepted.replacingOccurrences(of: "https://chatgpt.com", with: "https://example.invalid"),
+      accepted.replacingOccurrences(of: "NO_CONSTRAINT", with: "us"),
+      accepted.replacingOccurrences(of: "\"requiresOpenaiAuth\":true", with: "\"requiresOpenaiAuth\":false"),
     ] {
-      #expect(throws: MemoryAssistantError.unsupportedAccount) { try CodexMemoryAssistant.checkAccount(rejected) }
+      var session = try fixture.initialized()
+      #expect(throws: MemoryAssistantError.unsupportedAccount) { try session.receive(Data(rejected.utf8), diagnostics: Data()) }
     }
+    var keyed = try fixture.initialized()
     #expect(throws: MemoryAssistantError.subscriptionRequired) {
-      try CodexMemoryAssistant.checkAccount(account("apiKey", plan: "pro"))
+      try keyed.receive(Data(accepted.replacingOccurrences(of: "\"chatgpt\"", with: "\"apiKey\"").utf8),
+        diagnostics: Data())
     }
+    var signedOut = try fixture.initialized()
     #expect(throws: MemoryAssistantError.signInRequired) {
-      try CodexMemoryAssistant.checkAccount(result("""
-        {"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}
-        """))
+      try signedOut.receive(Data(#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#.utf8),
+        diagnostics: Data())
     }
-    #expect(throws: MemoryAssistantError.loginUnavailable) {
-      try CodexMemoryAssistant.checkAccount(result("""
-        {"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"}}}
-        """))
-    }
+    var expired = try fixture.initialized()
     #expect(throws: MemoryAssistantError.signInRequired) {
-      try CodexMemoryAssistant.checkAccount(result("""
-        {"id":2,"error":{"message":"401 Unauthorized"}}
-        """))
+      try expired.receive(
+        Data(#"{"id":2,"error":{"message":"workspace routing discovery unauthorized (401)"}}"#.utf8),
+        diagnostics: Data())
     }
-    #expect(throws: MemoryAssistantError.signInRequired) {
-      try CodexMemoryAssistant.checkAccount(result(
-        #"{"id":2,"error":{"message":"Workspace routing discovery failed"}}"#,
-        diagnostics: "Failed to refresh token: relative URL without a base"))
-    }
-    #expect(throws: MemoryAssistantError.loginUnavailable) {
-      try CodexMemoryAssistant.checkAccount(result(
-        String(decoding: personal.output, as: UTF8.self) + "\n" + #"{"id":2,"result":"ambiguous"}"#))
+    #expect(FileManager.default.fileExists(atPath: fixture.reference.path))
+  }
+
+  @Test func replacingOrOverwritingLoginAfterPreflightCannotReconnectTheTurn() throws {
+    for mode: Data.WritingOptions in [.atomic, []] {
+      let fixture = try RPCFixture()
+      defer { fixture.cleanUp() }
+      var session = try fixture.initialized()
+      let serverInput = try session.receive(Data(RPCFixture.account.utf8), diagnostics: Data())
+      guard case .send(let beforeTurn) = serverInput else {
+        Issue.record("Account check did not request the effective policy")
+        return
+      }
+      #expect(beforeTurn.range(of: RPCFixture.question) == nil)
+      #expect(!FileManager.default.fileExists(atPath: fixture.reference.path))
+      try Data("different fictional workspace login".utf8).write(to: fixture.saved, options: mode)
+      #expect(!FileManager.default.fileExists(atPath: fixture.reference.path))
+      for packet in [RPCFixture.requirements, RPCFixture.config] {
+        if case .send(let data) = try session.receive(Data(packet.utf8), diagnostics: Data()) {
+          #expect(data.range(of: RPCFixture.question) == nil)
+        } else {
+          Issue.record("Expected a preflight request while the saved login was detached")
+        }
+      }
+      guard case .send(let turn) = try session.receive(Data(RPCFixture.thread.utf8), diagnostics: Data()) else {
+        Issue.record("The verified session did not start its turn")
+        return
+      }
+      #expect(turn.range(of: RPCFixture.question) != nil)
+      #expect(!FileManager.default.fileExists(atPath: fixture.reference.path))
     }
   }
 
-  @Test func rejectedAccountOrChangedLoginNeverStartsAnswer() async throws {
+  @Test func failedDetachOrManagedPolicyPreventsTurn() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var managed = try fixture.initialized()
+    _ = try managed.receive(Data(RPCFixture.account.utf8), diagnostics: Data())
+    #expect(throws: MemoryAssistantError.managedCLI) {
+      try managed.receive(Data(#"{"id":3,"result":{"requirements":{"modelProvider":"custom"}}}"#.utf8),
+        diagnostics: Data())
+    }
+
+    var noReference = try fixture.initialized()
+    #expect(throws: MemoryAssistantError.isolationUnavailable) {
+      try noReference.receive(Data(RPCFixture.account.utf8), diagnostics: Data())
+    }
+  }
+
+  @Test func approvedSessionRejectsChangedAccountOrRemoteControl() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var session = try fixture.initialized()
+    _ = try session.receive(Data(RPCFixture.account.utf8), diagnostics: Data())
+    let notice = #"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro"}}"#
+    var changed = session
+    #expect(throws: MemoryAssistantError.loginChanged) {
+      try changed.receive(Data(notice.replacingOccurrences(of: "pro", with: "enterprise").utf8), diagnostics: Data())
+    }
+    #expect(try session.receive(Data(notice.utf8), diagnostics: Data()) == nil)
+    #expect(throws: MemoryAssistantError.loginChanged) {
+      try session.receive(Data(notice.utf8), diagnostics: Data())
+    }
+    #expect(throws: MemoryAssistantError.isolationUnavailable) {
+      try session.receive(
+        Data(#"{"method":"remoteControl/status/changed","params":{"status":"connected"}}"#.utf8), diagnostics: Data())
+    }
+  }
+
+  @Test func laterSupportedCLIStartsOnlyItsVerifiedSession() async throws {
     let home = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("pulse-login-fixture-\(UUID())")
     let login = home.appendingPathComponent(".codex/auth.json")
     try FileManager.default.createDirectory(at: login.deletingLastPathComponent(), withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: home) }
-    try Data("fixture metadata".utf8).write(to: login)
+    try Data("fictional login fixture".utf8).write(to: login)
     let context = MemoryQuestionContext(reading: Self.reading, topApps: [])
     let question = try MemoryQuestion(question: "Fictional approval fixture", context: context)
-
-    for (plan, change, expected) in [
-      ("business", false, MemoryAssistantError.unsupportedAccount),
-      ("plus", true, MemoryAssistantError.loginChanged),
-    ] {
-      let older = URL(fileURLWithPath: "/example/bin/codex")
-      let supported = home.appendingPathComponent(".local/bin/codex")
-      let assistant = CodexMemoryAssistant(home: home, executables: [older, supported]) { request in
-        let choseSupported = request.arguments.contains("CLI=\(supported.path)")
-        if request.arguments.last == "--version" {
-          let version = choseSupported ? CodexMemoryAssistant.supportedVersion : "0.158.0"
-          return self.result("codex-cli \(version)")
-        }
-        #expect(choseSupported)
-        if request.arguments.contains("status") {
-          return self.result("", diagnostics: "Logged in using ChatGPT")
-        }
-        if request.arguments.contains("app-server") {
-          #expect(request.input.range(of: Data(question.question.utf8)) == nil)
-          if change { try Data("changed fixture metadata".utf8).write(to: login, options: .atomic) }
-          return self.result("""
-            {"id":2,"result":{"account":{"type":"chatgpt","planType":"\(plan)"},"requiresOpenaiAuth":true,"workspaceRouting":{"backendOrigin":"https://chatgpt.com","accountRoutingOverride":"NO_CONSTRAINT"}}}
-            """)
-        }
-        Issue.record("An unverified question reached the answer runner")
-        throw MemoryAssistantError.unexpectedResponse
+    let older = URL(fileURLWithPath: "/example/bin/codex")
+    let supported = home.appendingPathComponent(".local/bin/codex")
+    let assistant = CodexMemoryAssistant(home: home, executables: [older, supported]) { request, conversation in
+      let choseSupported = request.arguments.contains("CLI=\(supported.path)")
+      if request.arguments.last == "--version" {
+        let version = choseSupported ? CodexMemoryAssistant.supportedVersion : "0.158.0"
+        return self.result("codex-cli \(version)")
       }
-      await #expect(throws: expected) { _ = try await assistant.answer(question) }
+      #expect(choseSupported)
+      #expect(request.arguments.contains("app-server"))
+      #expect(request.input.range(of: Data(question.question.utf8)) == nil)
+      let receive = try #require(conversation?())
+      _ = try receive(Data(RPCFixture.initialize.utf8), Data())
+      _ = try receive(Data(RPCFixture.account.replacingOccurrences(of: "\"pro\"", with: "\"enterprise\"").utf8), Data())
+      Issue.record("An unsupported workspace passed account verification")
+      return self.result("", status: 1)
     }
+    await #expect(throws: MemoryAssistantError.unsupportedAccount) { _ = try await assistant.answer(question) }
   }
 
-  @Test func loginAndVersionAreFailClosed() throws {
+  @Test func versionIsFailClosed() throws {
     try CodexMemoryAssistant.checkVersion(result("codex-cli \(CodexMemoryAssistant.supportedVersion)\n"))
     #expect(throws: MemoryAssistantError.unsupportedCLI) {
       try CodexMemoryAssistant.checkVersion(result("codex-cli 999.0.0"))
     }
-    try CodexMemoryAssistant.checkLogin(result("", diagnostics: "Logged in using ChatGPT\n"))
-    #expect(throws: MemoryAssistantError.subscriptionRequired) {
-      try CodexMemoryAssistant.checkLogin(result("", diagnostics: "Logged in using an API key - FAKE"))
+  }
+
+  @Test func replyRequiresCompletedTurnAndRejectsToolEvents() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var session = try fixture.startedTurn()
+    #expect(try session.receive(Data(RPCFixture.item("reasoning").utf8), diagnostics: Data()) == nil)
+    #expect(try session.receive(Data(RPCFixture.item("agentMessage").utf8), diagnostics: Data()) == nil)
+    guard case .complete(let reply) = try session.receive(Data(RPCFixture.completed.utf8), diagnostics: Data()) else {
+      Issue.record("The completed turn did not yield a reply")
+      return
     }
-    #expect(throws: MemoryAssistantError.signInRequired) {
-      try CodexMemoryAssistant.checkLogin(result("", status: 1, diagnostics: "Not logged in\n"))
+    #expect(reply == "Sample answer")
+
+    for tool in ["commandExecution", "fileChange", "mcpToolCall", "webSearch", "unknownType"] {
+      var copy = session
+      #expect(throws: MemoryAssistantError.toolActivity) {
+        try copy.receive(Data(RPCFixture.item(tool).utf8), diagnostics: Data())
+      }
     }
-    #expect(throws: MemoryAssistantError.loginUnavailable) {
-      try CodexMemoryAssistant.checkLogin(result("", status: 1, diagnostics: "Logged in using ChatGPT\n"))
+    #expect(throws: MemoryAssistantError.toolActivity) {
+      try session.receive(Data(#"{"id":42,"method":"item/commandExecution/requestApproval","params":{}}"#.utf8),
+        diagnostics: Data())
+    }
+    #expect(throws: MemoryAssistantError.unexpectedResponse) {
+      try session.receive(Data("unstructured diagnostic".utf8), diagnostics: Data())
     }
   }
 
-  @Test func replyRequiresSuccessfulTurnAndRejectsToolEvents() throws {
-    let completed = """
-      {"type":"thread.started","thread_id":"discard-me"}
-      {"type":"turn.started"}
-      {"type":"item.completed","item":{"type":"reasoning","text":"discard-me"}}
-      {"type":"item.completed","item":{"type":"agent_message","text":"Sample answer"}}
-      {"type":"turn.completed"}
+  private struct RPCFixture {
+    let folder: URL
+    let saved: URL
+    let reference: URL
+    static let question = Data("Fictional memory readings".utf8)
+    static let threadID = "00000000-0000-0000-0000-000000000001"
+    static let turnID = "00000000-0000-0000-0000-000000000002"
+    static let initialize = #"{"id":1,"result":{}}"#
+    static let account = #"{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":true,"workspaceRouting":{"backendOrigin":"https://chatgpt.com","accountRoutingOverride":"NO_CONSTRAINT"}}}"#
+    static let requirements = #"{"id":3,"result":{"requirements":null}}"#
+    static let config = #"{"id":4,"result":{"config":{"model_provider":"openai","chatgpt_base_url":"https://chatgpt.com/backend-api/"}}}"#
+    static let thread = """
+      {"id":5,"result":{"modelProvider":"openai","model":"\(CodexMemoryAssistant.model)","approvalPolicy":"never","sandbox":{"type":"readOnly"},"instructionSources":[],"thread":{"id":"\(threadID)","ephemeral":true}}}
       """
-    #expect(try CodexMemoryAssistant.reply(from: result(completed)) == "Sample answer")
-    for tool in ["command_execution", "file_change", "mcp_tool_call", "web_search", "unknown_type"] {
-      #expect(throws: MemoryAssistantError.toolActivity) {
-        try CodexMemoryAssistant.reply(from: result(
-          "{\"type\":\"item.started\",\"item\":{\"type\":\"\(tool)\"}}\n" + completed))
+    static let turn = """
+      {"id":6,"result":{"turn":{"id":"\(turnID)","status":"inProgress"}}}
+      """
+    static let completed = """
+      {"method":"turn/completed","params":{"threadId":"\(threadID)","turn":{"id":"\(turnID)","status":"completed"}}}
+      """
+
+    init() throws {
+      folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("pulse-binding-\(UUID())")
+      saved = folder.appendingPathComponent("fictional-login.json")
+      reference = folder.appendingPathComponent("auth.json")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      try Data("fictional personal login".utf8).write(to: saved)
+      try FileManager.default.createSymbolicLink(at: reference, withDestinationURL: saved)
+    }
+
+    func cleanUp() { try? FileManager.default.removeItem(at: folder) }
+
+    func initialized() throws -> CodexMemoryConversation {
+      var session = CodexMemoryConversation(loginReference: reference, encodedQuestion: Self.question)
+      _ = try session.receive(Data(Self.initialize.utf8), diagnostics: Data())
+      return session
+    }
+
+    func startedTurn() throws -> CodexMemoryConversation {
+      var session = try initialized()
+      for packet in [Self.account, Self.requirements, Self.config, Self.thread, Self.turn] {
+        _ = try session.receive(Data(packet.utf8), diagnostics: Data())
       }
+      return session
     }
-    #expect(throws: MemoryAssistantError.unexpectedResponse) {
-      try CodexMemoryAssistant.reply(from: result("unstructured diagnostic"))
-    }
-    #expect(throws: MemoryAssistantError.usageLimit) {
-      try CodexMemoryAssistant.reply(from: result("""
-        {"type":"turn.failed","error":{"message":"usage limit for private-account-id"}}
-        """, status: 1))
-    }
-    #expect(throws: MemoryAssistantError.network) {
-      try CodexMemoryAssistant.reply(from: result("", status: 1, diagnostics: "error sending request"))
+
+    static func item(_ type: String) -> String {
+      """
+      {"method":"item/completed","params":{"threadId":"\(threadID)","turnId":"\(turnID)","item":{"type":"\(type)","text":"Sample answer"}}}
+      """
     }
   }
 
@@ -243,10 +313,15 @@ struct MemoryAssistantTests {
       "{ print \"{\\\"id\\\":\" NR \"}\"; fflush() }",
     ])
     rpc.input = Data("initialize\n".utf8)
-    rpc.handshake = .init(
-      afterResponseID: 1, nextInput: Data("account/read\n".utf8), closeAfterResponseID: 2)
-    let result = try await MemoryAssistantProcess.run(rpc)
-    #expect(result.output == Data("{\"id\":1}\n{\"id\":2}\n".utf8))
+    let result = try await MemoryAssistantProcess.run(rpc) {
+      { line, _ in
+        if line == Data("{\"id\":1}".utf8) { return .send(Data("account/read\n".utf8)) }
+        guard line == Data("{\"id\":2}".utf8) else { throw MemoryAssistantError.unexpectedResponse }
+        return .complete("handshake completed")
+      }
+    }
+    #expect(result.reply == "handshake completed")
+    #expect(result.output.isEmpty)
     #expect(result.status == 0)
   }
 
@@ -302,8 +377,8 @@ struct LiveCodexMemoryAssistantTests {
       let executable = URL(fileURLWithPath: path)
       let plan = CodexMemoryAssistant.invocation(
         executable, sandbox: sandbox, directory: work,
-        authFile: sharedLogin, stage: .answer)
-      let prefix = plan.arguments.prefix { $0 != "exec" }
+        authFile: sharedLogin, stage: .session)
+      let prefix = plan.arguments.prefix { $0 != "app-server" }
       return try await MemoryAssistantProcess.run(.init(
         executable: sandbox, arguments: Array(prefix) + args, directory: work, environment: plan.environment,
         input: input))
@@ -322,6 +397,10 @@ struct LiveCodexMemoryAssistantTests {
     #expect(loginWrite.status != 0)
     #expect(try Data(contentsOf: sharedLogin) == loginFixture)
     #expect(try await isolated("/usr/bin/env", ["/usr/bin/true"]).status != 0)
+    try FileManager.default.removeItem(at: loginReference)
+    let recreate = try await isolated("/usr/bin/tee", [loginReference.path], input: Data("replacement".utf8))
+    #expect(recreate.status != 0)
+    #expect(!FileManager.default.fileExists(atPath: loginReference.path))
   }
 
   @Test(.enabled(if: ProcessInfo.processInfo.environment["MAC_PULSE_TEST_CODEX"] == "1"))

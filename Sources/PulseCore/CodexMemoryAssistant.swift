@@ -6,20 +6,24 @@ import Foundation
 public struct CodexMemoryAssistant: Sendable {
   private let home: URL
   private let executables: [URL]
-  private let run: @Sendable (MemoryAssistantInvocation) async throws -> MemoryAssistantProcessResult
+  private let run: @Sendable (
+    MemoryAssistantInvocation, MemoryAssistantProcess.Conversation?
+  ) async throws -> MemoryAssistantProcessResult
   public static let supportedVersion = "0.159.2"
-  private static let model = "gpt-5.6-luna"
+  static let model = "gpt-5.6-luna"
 
   public init() {
     let home = FileManager.default.homeDirectoryForCurrentUser
     self.home = home
     executables = Self.findCLIs(home: home)
-    run = { try await MemoryAssistantProcess.run($0) }
+    run = { try await MemoryAssistantProcess.run($0, conversation: $1) }
   }
 
   init(
     home: URL, executables: [URL],
-    run: @escaping @Sendable (MemoryAssistantInvocation) async throws -> MemoryAssistantProcessResult
+    run: @escaping @Sendable (
+      MemoryAssistantInvocation, MemoryAssistantProcess.Conversation?
+    ) async throws -> MemoryAssistantProcessResult
   ) {
     self.home = home
     self.executables = executables
@@ -39,27 +43,28 @@ public struct CodexMemoryAssistant: Sendable {
     defer { try? FileManager.default.removeItem(at: directory) }
     let authFile = home.appendingPathComponent(".codex", isDirectory: true).resolvingSymlinksInPath()
       .appendingPathComponent("auth.json")
-    guard let originalLogin = LoginFileVersion(authFile) else { throw MemoryAssistantError.signInRequired }
-    // Give the CLI a disposable CODEX_HOME for its required installation state. The link
-    // lets Codex open its existing login in place without Mac Pulse reading or copying it.
-    try FileManager.default.createSymbolicLink(
-      at: directory.appendingPathComponent("auth.json"), withDestinationURL: authFile)
+    var authInfo = stat()
+    guard lstat(authFile.path, &authInfo) == 0, authInfo.st_mode & S_IFMT == S_IFREG else {
+      throw MemoryAssistantError.signInRequired
+    }
+    // The official CLI preloads the saved login through this temporary reference.
+    // Its conversation removes the reference before it sends any memory data.
+    let loginReference = directory.appendingPathComponent("auth.json")
+    try FileManager.default.createSymbolicLink(at: loginReference, withDestinationURL: authFile)
     let catalog = directory.appendingPathComponent("models.json")
     try Self.modelCatalog.write(to: catalog, atomically: true, encoding: .utf8)
     let executable = try await supportedCLI(sandbox: sandbox, directory: directory, authFile: authFile)
-    let login = try await run(Self.invocation(
-      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .login))
-    try Self.checkLogin(login)
-    let account = try await run(Self.invocation(
-      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .account))
-    try Self.checkAccount(account)
-    // Only metadata is inspected. If Terminal changed the active login during the
-    // account check, require a new authorization before supplying the question.
-    guard LoginFileVersion(authFile) == originalLogin else { throw MemoryAssistantError.loginChanged }
-    let result = try await run(Self.invocation(
-      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .answer,
-      input: input))
-    return try Self.reply(from: result)
+    let invocation = Self.invocation(
+      executable, sandbox: sandbox, directory: directory, authFile: authFile, stage: .session)
+    let result = try await run(invocation) {
+      var conversation = CodexMemoryConversation(loginReference: loginReference, encodedQuestion: input)
+      return { line, diagnostics in try conversation.receive(line, diagnostics: diagnostics) }
+    }
+    guard result.status == 0, let reply = result.reply else {
+      throw Self.errorCategory(String(decoding: result.diagnostics, as: UTF8.self))
+        ?? MemoryAssistantError.unexpectedResponse
+    }
+    return reply
   }
 
   private func supportedCLI(sandbox: URL, directory: URL, authFile: URL) async throws -> URL {
@@ -68,7 +73,7 @@ public struct CodexMemoryAssistant: Sendable {
       try Task.checkCancellation()
       do {
         let result = try await run(Self.invocation(
-          candidate, sandbox: sandbox, directory: directory, authFile: authFile, stage: .version))
+          candidate, sandbox: sandbox, directory: directory, authFile: authFile, stage: .version), nil)
         try Self.checkVersion(result)
         return candidate
       } catch let error as MemoryAssistantError {
@@ -112,10 +117,10 @@ public struct CodexMemoryAssistant: Sendable {
     return found
   }
 
-  enum Stage { case version, login, account, answer }
+  enum Stage { case version, session }
 
   static func invocation(
-    _ executable: URL, sandbox: URL, directory: URL, authFile: URL, stage: Stage, input: Data = Data()
+    _ executable: URL, sandbox: URL, directory: URL, authFile: URL, stage: Stage
   ) -> MemoryAssistantInvocation {
     let path = directory.path
     let environment = [
@@ -135,11 +140,9 @@ public struct CodexMemoryAssistant: Sendable {
     switch stage {
     case .version:
       arguments = ["--version"]
-    case .login:
-      arguments = ["login", "status"] + configuration.flatMap { ["-c", $0] }
-    case .account, .answer:
+    case .session:
       let controls = [
-        "forced_login_method=\"chatgpt\"", "approval_policy=\"never\"", "allow_login_shell=false",
+        "approval_policy=\"never\"", "allow_login_shell=false",
         "web_search=\"disabled\"", "mcp_servers={}", "project_doc_max_bytes=0",
         "cloud.skills.enabled=false", "orchestrator.mcp.enabled=false",
         "model_catalog_json=\(quoted(path + "/models.json"))",
@@ -159,35 +162,18 @@ public struct CodexMemoryAssistant: Sendable {
       ]
       let restrictions = (configuration + controls).flatMap { ["-c", $0] }
         + disabled.flatMap { ["--disable", $0] }
-      if stage == .account {
-        arguments = ["app-server", "--stdio", "--strict-config"] + restrictions
-      } else {
-        arguments = [
-          "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral",
-          "--skip-git-repo-check", "--sandbox", "read-only", "--json", "--color", "never", "--model", model,
-        ] + restrictions + ["-"]
-      }
+      arguments = ["app-server", "--stdio", "--strict-config"] + restrictions
     }
-    let initialize = """
-      {"id":1,"method":"initialize","params":{"clientInfo":{"name":"mac_pulse","version":"1"},"capabilities":{"experimentalApi":true}}}
-
-      """
-    let readAccount = """
-      {"method":"initialized"}
-      {"id":2,"method":"account/read","params":{"refreshToken":false}}
-
-      """
     return MemoryAssistantInvocation(
       executable: sandbox,
       arguments: [
         "-D", "CLI=\(executable.path)", "-D", "WORK=\(path)", "-D", "AUTH=\(authFile.path)",
+        "-D", "AUTH_REF=\(path)/auth.json",
         "-p", profile(for: stage), executable.path,
       ] + arguments,
       directory: directory, environment: environment,
-      input: stage == .account ? Data(initialize.utf8) : stage == .answer ? input : Data(),
-      handshake: stage == .account
-        ? .init(afterResponseID: 1, nextInput: Data(readAccount.utf8), closeAfterResponseID: 2) : nil,
-      timeout: stage == .answer ? 60 : stage == .version ? 3 : 10)
+      input: stage == .session ? CodexMemoryConversation.initialization : Data(),
+      timeout: stage == .session ? 60 : 3)
   }
 
   private static func profile(for stage: Stage) -> String {
@@ -209,19 +195,13 @@ public struct CodexMemoryAssistant: Sendable {
         (literal "/private/etc/ssl/cert.pem"))
       (deny file-write* (with no-log))
       (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
-      (deny file-write* (literal (param "AUTH")) (with no-log))
+      (deny file-write* (literal (param "AUTH")) (literal (param "AUTH_REF")) (with no-log))
       (deny network-bind (with no-log))
       """
     switch stage {
     case .version:
       return profile + "\n(deny network-outbound (with no-log))"
-    case .login:
-      // Status receives no question and has no network access.
-      return profile + """
-        \n(deny network-outbound (with no-log))
-        (allow file-read-data (literal (param "AUTH")))
-        """
-    case .account, .answer:
+    case .session:
       return profile + """
         \n(allow file-read-data (literal (param "AUTH")))
         """
@@ -235,144 +215,15 @@ public struct CodexMemoryAssistant: Sendable {
     guard version == "codex-cli \(supportedVersion)" else { throw MemoryAssistantError.unsupportedCLI }
   }
 
-  static func checkLogin(_ result: MemoryAssistantProcessResult) throws {
-    let lines = (String(decoding: result.output, as: UTF8.self) + "\n"
-      + String(decoding: result.diagnostics, as: UTF8.self)).split(whereSeparator: \.isNewline)
-    if result.status == 0 && lines.contains("Logged in using ChatGPT") { return }
-    if result.status == 0 { throw MemoryAssistantError.subscriptionRequired }
-    if lines.contains("Not logged in") { throw MemoryAssistantError.signInRequired }
-    throw MemoryAssistantError.loginUnavailable
-  }
-
-  private struct LoginFileVersion: Equatable {
-    let device: dev_t
-    let inode: ino_t
-    let modified: timespec
-    let changed: timespec
-    let size: off_t
-
-    init?(_ file: URL) {
-      var info = stat()
-      guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-      device = info.st_dev
-      inode = info.st_ino
-      modified = info.st_mtimespec
-      changed = info.st_ctimespec
-      size = info.st_size
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-      lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size
-        && lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec
-        && lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
-    }
-  }
-
-  private struct AccountResponse: Decodable {
-    struct Account: Decodable {
-      let type: String
-      let planType: String?
-    }
-    struct Routing: Decodable {
-      let backendOrigin: String
-      let accountRoutingOverride: String
-    }
-    struct Status: Decodable {
-      let account: Account?
-      let requiresOpenaiAuth: Bool
-      let workspaceRouting: Routing?
-    }
-    struct Failure: Decodable { let message: String }
-    let result: Status?
-    let error: Failure?
-  }
-
-  static func checkAccount(_ result: MemoryAssistantProcessResult) throws {
-    let diagnosticError = errorCategory(String(decoding: result.diagnostics, as: UTF8.self))
-    let replies = MemoryAssistantProcess.responses(to: 2, in: result.output)
-    guard result.status == 0, replies.count == 1, let data = replies.first,
-      let reply = try? JSONDecoder().decode(AccountResponse.self, from: data)
-    else { throw diagnosticError ?? MemoryAssistantError.loginUnavailable }
-    if let failure = reply.error {
-      throw errorCategory(failure.message) ?? diagnosticError ?? MemoryAssistantError.loginUnavailable
-    }
-    guard let status = reply.result, status.requiresOpenaiAuth else {
-      throw MemoryAssistantError.unsupportedAccount
-    }
-    guard let account = status.account else { throw MemoryAssistantError.signInRequired }
-    guard account.type == "chatgpt" else { throw MemoryAssistantError.subscriptionRequired }
-    let personalPlans: Set<String> = ["free", "go", "plus", "pro", "prolite", "promax"]
-    guard let plan = account.planType, personalPlans.contains(plan),
-      let routing = status.workspaceRouting, routing.backendOrigin == "https://chatgpt.com",
-      routing.accountRoutingOverride == "NO_CONSTRAINT"
-    else { throw MemoryAssistantError.unsupportedAccount }
-  }
-
-  private struct Event: Decodable {
-    struct Item: Decodable {
-      let type: String
-      let text: String?
-    }
-    struct Failure: Decodable { let message: String? }
-    let type: String
-    let item: Item?
-    let message: String?
-    let error: Failure?
-  }
-
-  static func reply(from result: MemoryAssistantProcessResult) throws -> String {
-    var answer: String?
-    var completed = false
-    var failed = false
-    var error = errorCategory(String(decoding: result.diagnostics, as: UTF8.self))
-    let decoder = JSONDecoder()
-    for line in result.output.split(separator: 0x0a) {
-      guard let event = try? decoder.decode(Event.self, from: Data(line)) else {
-        throw MemoryAssistantError.unexpectedResponse
-      }
-      switch event.type {
-      case "thread.started", "turn.started":
-        break
-      case "turn.completed":
-        completed = true
-      case "turn.failed":
-        failed = true
-        error = errorCategory(event.error?.message ?? "") ?? error
-      case "error":
-        error = errorCategory(event.message ?? "") ?? error
-      case "item.started", "item.updated", "item.completed":
-        guard let item = event.item else { throw MemoryAssistantError.unexpectedResponse }
-        switch item.type {
-        case "reasoning":
-          break
-        case "agent_message":
-          if event.type == "item.completed" { answer = item.text }
-        case "error":
-          // A CLI warning can signal that a requested control could not be applied.
-          throw error ?? MemoryAssistantError.unexpectedResponse
-        default:
-          throw MemoryAssistantError.toolActivity
-        }
-      default:
-        throw MemoryAssistantError.unexpectedResponse
-      }
-    }
-    guard result.status == 0, completed, !failed else {
-      throw error ?? MemoryAssistantError.unexpectedResponse
-    }
-    guard let answer = answer?.trimmingCharacters(in: .whitespacesAndNewlines), !answer.isEmpty else {
-      throw MemoryAssistantError.unexpectedResponse
-    }
-    guard answer.utf8.count <= MemoryQuestion.replyLimit else { throw MemoryAssistantError.responseTooLarge }
-    return answer
-  }
-
-  private static func errorCategory(_ message: String) -> MemoryAssistantError? {
+  static func errorCategory(_ message: String) -> MemoryAssistantError? {
     let text = message.lowercased()
     if ["api key is currently", "chatgpt login is required"].contains(where: text.contains) {
       return .subscriptionRequired
     }
-    if ["not logged in", "401 unauthorized", "refresh token", "authentication failed"].contains(where: text.contains) {
+    if [
+      "not logged in", "401 unauthorized", "refresh token", "authentication failed",
+      "workspace routing discovery unauthorized (401)",
+    ].contains(where: text.contains) {
       return .signInRequired
     }
     if ["rate limit", "usage limit", "usage_limit", "429 too many"].contains(where: text.contains) {
