@@ -153,7 +153,14 @@ struct CodexMemoryConversation {
       }
       throw CodexMemoryAssistant.errorCategory(errorMessage ?? "")
         ?? diagnosticError ?? MemoryAssistantError.unexpectedResponse
-    case "configWarning", "warning", "deprecationNotice", "model/rerouted":
+    case "warning":
+      // The pinned CLI appends the transport error to this fixed prefix.
+      let fallbackPrefix = "Falling back from WebSockets to HTTPS transport. "
+      guard !turnCompleted, turnID != nil, let threadID, params["threadId"] as? String == threadID,
+        let message = params["message"] as? String, message.hasPrefix(fallbackPrefix),
+        message.utf8.count > fallbackPrefix.utf8.count
+      else { throw diagnosticError ?? MemoryAssistantError.unexpectedResponse }
+    case "configWarning", "deprecationNotice", "model/rerouted":
       throw diagnosticError ?? MemoryAssistantError.unexpectedResponse
     default:
       throw MemoryAssistantError.toolActivity

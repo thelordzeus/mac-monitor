@@ -295,6 +295,42 @@ struct MemoryAssistantTests {
     }
   }
 
+  @Test func transportFallbackWaitsForTheCompletedReply() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var session = try fixture.startedTurn()
+    let diagnostics = Data("stream disconnected".utf8)
+
+    #expect(try session.receive(RPCFixture.streamError(), diagnostics: diagnostics) == nil)
+    #expect(try session.receive(RPCFixture.warning(RPCFixture.fallbackWarning), diagnostics: diagnostics) == nil)
+    #expect(try session.receive(RPCFixture.streamError(), diagnostics: diagnostics) == nil)
+    #expect(try session.receive(Data(RPCFixture.item("agentMessage").utf8), diagnostics: diagnostics) == nil)
+    guard case .complete(let reply) = try session.receive(Data(RPCFixture.completed.utf8), diagnostics: diagnostics) else {
+      Issue.record("The HTTPS fallback did not yield its completed reply")
+      return
+    }
+    #expect(reply == "Sample answer")
+  }
+
+  @Test func transportFallbackRejectsUnrelatedWarnings() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var preflight = try fixture.initialized()
+    #expect(throws: MemoryAssistantError.unexpectedResponse) {
+      try preflight.receive(RPCFixture.warning(RPCFixture.fallbackWarning), diagnostics: Data())
+    }
+    var session = try fixture.startedTurn()
+    for warning in [
+      RPCFixture.warning("Fictional unrelated provider warning"),
+      RPCFixture.warning(RPCFixture.fallbackWarning, thread: RPCFixture.turnID),
+      RPCFixture.warning("Falling back from WebSockets to HTTPS transport. "),
+    ] {
+      #expect(throws: MemoryAssistantError.unexpectedResponse) {
+        try session.receive(warning, diagnostics: Data())
+      }
+    }
+  }
+
   private struct RPCFixture {
     let folder: URL
     let saved: URL
@@ -302,6 +338,7 @@ struct MemoryAssistantTests {
     static let question = Data("Fictional memory readings".utf8)
     static let threadID = "00000000-0000-0000-0000-000000000001"
     static let turnID = "00000000-0000-0000-0000-000000000002"
+    static let fallbackWarning = "Falling back from WebSockets to HTTPS transport. Fictional stream disconnected"
     static let initialize = #"{"id":1,"result":{}}"#
     static let account = #"{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":true,"workspaceRouting":{"backendOrigin":"https://chatgpt.com","accountRoutingOverride":"NO_CONSTRAINT"}}}"#
     static let requirements = #"{"id":3,"result":{"requirements":null}}"#
@@ -350,6 +387,12 @@ struct MemoryAssistantTests {
     static func streamError(willRetry: Bool = true, thread: String = threadID, turn: String = turnID) -> Data {
       Data("""
         {"method":"error","params":{"error":{"message":"stream disconnected"},"willRetry":\(willRetry),"threadId":"\(thread)","turnId":"\(turn)"}}
+        """.utf8)
+    }
+
+    static func warning(_ message: String, thread: String = threadID) -> Data {
+      Data("""
+        {"method":"warning","params":{"threadId":"\(thread)","message":"\(message)"}}
         """.utf8)
     }
   }
