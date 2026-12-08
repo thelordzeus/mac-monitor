@@ -280,6 +280,21 @@ struct MemoryAssistantTests {
     }
   }
 
+  @Test func streamRetryRequiresAJSONBooleanAndAnErrorMessage() throws {
+    let fixture = try RPCFixture()
+    defer { fixture.cleanUp() }
+    var session = try fixture.startedTurn()
+    let notice = String(decoding: RPCFixture.streamError(), as: UTF8.self)
+    let numericFlag = notice.replacingOccurrences(of: #""willRetry":true"#, with: #""willRetry":1"#)
+    #expect(throws: MemoryAssistantError.network) {
+      try session.receive(Data(numericFlag.utf8), diagnostics: Data())
+    }
+    let missingMessage = notice.replacingOccurrences(of: #"{"message":"stream disconnected"}"#, with: "{}")
+    #expect(throws: MemoryAssistantError.unexpectedResponse) {
+      try session.receive(Data(missingMessage.utf8), diagnostics: Data())
+    }
+  }
+
   private struct RPCFixture {
     let folder: URL
     let saved: URL

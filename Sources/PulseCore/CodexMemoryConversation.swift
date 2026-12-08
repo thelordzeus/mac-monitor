@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Drives one stdio app-server connection from account verification through turn completion.
@@ -141,14 +142,16 @@ struct CodexMemoryConversation {
       }
     case "modelProvider/authRecoveryStarted", "modelProvider/authRecoveryCompleted":
       throw MemoryAssistantError.signInRequired
-    case "error" where params["willRetry"] as? Bool == true:
-      // Codex handles the reconnect within the active turn.
-      guard !turnCompleted, let threadID, let turnID,
-        params["threadId"] as? String == threadID, params["turnId"] as? String == turnID
-      else { throw MemoryAssistantError.unexpectedResponse }
     case "error":
-      let error = params["error"] as? Object
-      throw CodexMemoryAssistant.errorCategory(error?["message"] as? String ?? "")
+      let errorMessage = (params["error"] as? Object)?["message"] as? String
+      // JSON numbers also bridge to Bool. The parsed boolean true is a CFBoolean singleton.
+      if errorMessage != nil, (params["willRetry"] as? NSNumber) === kCFBooleanTrue {
+        guard !turnCompleted, let threadID, let turnID,
+          params["threadId"] as? String == threadID, params["turnId"] as? String == turnID
+        else { throw MemoryAssistantError.unexpectedResponse }
+        return nil
+      }
+      throw CodexMemoryAssistant.errorCategory(errorMessage ?? "")
         ?? diagnosticError ?? MemoryAssistantError.unexpectedResponse
     case "configWarning", "warning", "deprecationNotice", "model/rerouted":
       throw diagnosticError ?? MemoryAssistantError.unexpectedResponse
